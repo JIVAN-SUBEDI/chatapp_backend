@@ -1306,3 +1306,125 @@ def livekit_webhook(request):
         print("LIVEKIT WEBHOOK ERROR:", exc)
         return HttpResponse(status=400)
     return HttpResponse(status=200)
+
+# ═════════════════════════════════════════════════════════════════════════
+#  HOLD  – POST {on_hold: true|false}
+# ═════════════════════════════════════════════════════════════════════════
+class HoldCallView(APIView):
+    """Media is paused on the device; this only tells the other people."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request, call_id):
+        on_hold = _as_boolean(request.data.get("on_hold", True))
+        call = cs.get_call(call_id)
+        if not call:
+            return Response({"error": "Call not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        me = CallParticipant.objects.filter(call=call, user=request.user).first()
+        if not me or me.left_at is not None or me.status == CallParticipant.INVITED:
+            return Response({"error": "You are not in this call"},
+                            status=status.HTTP_403_FORBIDDEN)
+
+        other_ids = list(
+            CallParticipant.objects
+            .filter(call=call, left_at__isnull=True)
+            .exclude(status=CallParticipant.INVITED)
+            .exclude(user=request.user)
+            .values_list("user_id", flat=True)
+        )
+        payload = {
+            "call_id": str(call.id),
+            "user_id": str(request.user.id),
+            "name": user_display_name(request.user),
+            "on_hold": on_hold,
+            "at": timezone.now().isoformat(),
+        }
+        if other_ids:
+            notify_users(other_ids, "call_hold", payload, call.conversation_id)
+        return Response({"success": True, **_rest(payload)})
+
+
+# ═════════════════════════════════════════════════════════════════════════
+#  CALL HISTORY – GET /chat/calls/history/?conversation_id=&limit=
+#  Used by the Calls tab and by the call rows inside each chat.
+# ═════════════════════════════════════════════════════════════════════════
+def _call_history_item(call, me, my_part, request=None):
+    group = cs.is_group_call(call)
+    title, avatar = cs.title_for(call, me, group, request)
+    outgoing = call.caller_id == me.id
+    active = call.status in cs.ACTIVE
+
+    # What happened, from MY point of view.
+    if active:
+        result = "ongoing" if call.status == CallSession.ACCEPTED else "ringing"
+    elif outgoing:
+        if call.answered_at:
+            result = "answered"
+        elif call.status == CallSession.CANCELLED:
+            result = "cancelled"
+        elif call.status == CallSession.REJECTED:
+            result = "declined"
+        else:
+            result = "no_answer"
+    else:
+        if my_part.joined_at:
+            result = "answered"
+        elif my_part.status == CallParticipant.DECLINED:
+            result = "declined"
+        else:
+            result = "missed"
+
+    duration = 0
+    if call.answered_at and call.ended_at:
+        duration = max(0, int((call.ended_at - call.answered_at).total_seconds()))
+
+    caller = call.caller
+    return {
+        "call_id": str(call.id),
+        "conversation_id": str(call.conversation_id),
+        "is_group": group,
+        "is_video": call.call_type == CallSession.VIDEO,
+        "outgoing": outgoing,
+        "result": result,          # answered | missed | declined | no_answer | cancelled | ringing | ongoing
+        "status": call.status,
+        "title": title,
+        "avatar": avatar,
+        "caller_id": str(call.caller_id) if call.caller_id else "",
+        "caller_name": user_display_name(caller) if caller else "",
+        "started_at": call.created_at.isoformat(),
+        "answered_at": call.answered_at.isoformat() if call.answered_at else None,
+        "ended_at": call.ended_at.isoformat() if call.ended_at else None,
+        "duration": duration,      # seconds, 0 if never answered
+    }
+
+
+class CallHistoryView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        try:
+            limit = max(1, min(int(request.GET.get("limit", 100)), 300))
+        except (TypeError, ValueError):
+            limit = 100
+
+        # Close calls that rang out without anyone answering.
+        try:
+            cs.expire_stale_ringing_calls()
+        except Exception as exc:  # never break the history because of this
+            print("CALL HISTORY expire error:", exc)
+
+        parts = (
+            CallParticipant.objects
+            .filter(user=request.user)
+            .select_related("call", "call__conversation", "call__caller", "call__receiver")
+            .order_by("-call__created_at")
+        )
+        conversation_id = request.GET.get("conversation_id")
+        if conversation_id:
+            parts = parts.filter(call__conversation_id=conversation_id)
+
+        results = [
+            _call_history_item(p.call, request.user, p, request)
+            for p in parts[:limit]
+        ]
+        return Response({"results": results})
