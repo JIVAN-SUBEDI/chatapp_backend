@@ -19,7 +19,7 @@ from .models import UserFCMToken
 logger = logging.getLogger(__name__)
 
 PRODUCTION = "https://api.push.apple.com"
-SANDBOX = "https://api.development.push.apple.com"      # builds run from Xcode
+SANDBOX = "https://api.sandbox.push.apple.com"      # builds run from Xcode
 
 JWT_LIFETIME = 50 * 60          # Apple accepts 20–60 minutes
 _jwt_lock = threading.Lock()
@@ -87,8 +87,11 @@ def send_voip_push(*, voip_token, call_data):
         payload = _payload(call_data)
         with httpx.Client(http2=True, timeout=5) as client:
             status, reason = _post(client, PRODUCTION, voip_token, payload)
-            if reason == "BadDeviceToken":
-                # Tokens of development builds only exist on Apple's sandbox.
+            first = (status, reason)
+            if status == 403 or reason == "BadDeviceToken":
+                # Tokens of development builds only exist on Apple's sandbox. A
+                # 403 can also mean our key is for the other environment.
+                logger.warning("VoIP push: production said %s %s, trying sandbox", *first)
                 status, reason = _post(client, SANDBOX, voip_token, payload)
     except FileNotFoundError:
         logger.error("VoIP push skipped, APNs key not found: %s", settings.APNS_KEY_PATH)
@@ -102,9 +105,11 @@ def send_voip_push(*, voip_token, call_data):
         return True
 
     logger.error("VoIP push rejected by Apple: %s %s", status, reason)
-    if status == 410 or reason == "BadDeviceToken":
+    # Only a token unknown to BOTH servers is bad. If production refused our key
+    # (403), the sandbox's BadDeviceToken says nothing about a production token.
+    if status == 410 or (reason == "BadDeviceToken" and first[1] == "BadDeviceToken"):
         forget_voip_token(voip_token)
-    elif status == 403:
+    elif 403 in (status, first[0]):
         _forget_provider_token()
     return False
 

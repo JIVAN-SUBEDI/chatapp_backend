@@ -491,11 +491,36 @@ class VoipPushTests(Base):
                          ("Family", "Asha", True))
 
     def test_development_build_uses_sandbox(self):
-        self.answers["api.push.apple.com"] = (400, "BadDeviceToken")
-        cs.push_incoming([self.b.id], self.CALL)
-        self.assertEqual(self.requests[1].url.host, "api.development.push.apple.com")
-        self.fcm.assert_not_called()
-        self.assertTrue(UserFCMToken.objects.filter(voip_token=V1).exists())
+        for answer in ((400, "BadDeviceToken"), (403, "BadDeviceToken"),
+                       (403, "BadEnvironmentKeyInToken")):
+            with self.subTest(answer):
+                self.requests.clear()
+                self.answers["api.push.apple.com"] = answer
+                cs.push_incoming([self.b.id], self.CALL)
+                first, second = self.requests
+                self.assertEqual(second.url.host, "api.sandbox.push.apple.com")
+                self.assertEqual(second.url.path, first.url.path)
+                self.assertEqual(second.content, first.content)
+                for h in ("authorization", "apns-topic", "apns-push-type",
+                          "apns-priority", "apns-expiration"):
+                    self.assertEqual(second.headers[h], first.headers[h])
+                self.fcm.assert_not_called()
+                self.assertTrue(UserFCMToken.objects.filter(voip_token=V1).exists())
+
+    def test_both_servers_refuse_sends_banner(self):
+        # A refused key must not delete a good token; a token both call bad goes.
+        for production, kept in (((403, "InvalidProviderToken"), V1),
+                                 ((400, "BadDeviceToken"), None)):
+            with self.subTest(production):
+                self.requests.clear()
+                self.fcm.reset_mock()
+                self.answers["api.push.apple.com"] = production
+                self.answers["api.sandbox.push.apple.com"] = (400, "BadDeviceToken")
+                with self.assertLogs("chats.apns", "ERROR"):
+                    cs.push_incoming([self.b.id], self.CALL)
+                self.assertEqual(len(self.requests), 2)
+                self.assertEqual(self.fcm.call_args.kwargs["token"], "f1")
+                self.assertEqual(UserFCMToken.objects.get().voip_token, kept)
 
     def test_dead_token_is_deleted_and_banner_used(self):
         self.answers["api.push.apple.com"] = (410, "Unregistered")

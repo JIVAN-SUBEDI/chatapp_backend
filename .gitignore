@@ -9,6 +9,7 @@ Use this final `.gitignore`:
 # Database
 db.sqlite3
 *.sqlite3
+*.sqlite3-*
 *.db
 
 # Environment files

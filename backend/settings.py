@@ -114,6 +114,17 @@ DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.sqlite3",
         "NAME": BASE_DIR / "db.sqlite3",
+        "OPTIONS": {
+            # SQLite allows one writer at a time. Without these, two requests
+            # writing together fail with "database is locked".
+            "timeout": 20,                      # seconds to wait for our turn
+            # Queue at the start of a transaction. By default SQLite queues at
+            # the first write, and if we already read something it fails at
+            # once, ignoring the timeout.
+            "transaction_mode": "IMMEDIATE",
+            # WAL: readers don't block the writer. Needs a local disk.
+            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        },
     }
 }
 
