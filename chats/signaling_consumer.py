@@ -5,7 +5,9 @@ from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 from django.contrib.auth import get_user_model
 
+from .blocks import can_signal
 from .models import ConversationMember
+from .realtime import user_display_name
 
 User = get_user_model()
 
@@ -364,6 +366,12 @@ class CallSignalingConsumer(AsyncWebsocketConsumer):
                 self.user.id,
             )
 
+        if target_user is not None and not await database_sync_to_async(can_signal)(
+            self.user.id, target_user
+        ):
+            await self.send_json({"error": "This user can't be called", "event": event})
+            return
+
         call_id = (
             payload.get("call_id")
             or payload.get("callId")
@@ -635,15 +643,7 @@ class CallSignalingConsumer(AsyncWebsocketConsumer):
     @database_sync_to_async
     def get_user_display_name(self, user_id):
         try:
-            user = User.objects.get(id=user_id)
-
-            for field in ["full_name", "name", "username", "phone"]:
-                value = getattr(user, field, None)
-
-                if value:
-                    return str(value)
-
-            return "Incoming call"
+            return user_display_name(User.objects.get(id=user_id))
         except User.DoesNotExist:
             return "Incoming call"
 

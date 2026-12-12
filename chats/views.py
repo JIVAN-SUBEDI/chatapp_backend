@@ -18,6 +18,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from . import call_service as cs
+from .blocks import (
+    block_user,
+    blocked_ids,
+    is_blocked_between,
+    private_conversations,
+    send_denied_reason,
+    unblock_user,
+)
 from .models import (
     CallParticipant,
     CallSession,
@@ -25,6 +33,8 @@ from .models import (
     ConversationMember,
     Message,
     MessageAttachment,
+    Report,
+    UserBlock,
     UserFCMToken,
 )
 from .realtime import (
@@ -34,7 +44,7 @@ from .realtime import (
     user_avatar_url,
     user_display_name,
 )
-from .serializers import ConversationSerializer, MessageSerializer
+from .serializers import ConversationSerializer, MessageSerializer, UserMiniSerializer
 
 User = get_user_model()
 
@@ -50,6 +60,12 @@ def _notify_conversation_changed(conversation, request, event="conversation_upda
         conversation.id, event, _conversation_payload(conversation, request),
         include_blocked=True,
     )
+
+
+def _find_user_by_phone(phone):
+    """Exact match on the FULL number – works whether or not it is hidden."""
+    phone = str(phone or "").strip().replace(" ", "").replace("-", "")
+    return User.objects.filter(phone=phone, is_active=True).first() if phone else None
 
 
 def detect_message_type(file):
@@ -119,38 +135,41 @@ class StartPrivateChatView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        """{"user_id": 5} or {"phone": "+97798..."} (the full number)."""
         other_user_id = request.data.get("user_id")
+        phone = request.data.get("phone")
 
-        if not other_user_id:
-            return Response({"error": "user_id is required"}, status=400)
+        if not other_user_id and not phone:
+            return Response({"error": "user_id or phone is required"}, status=400)
 
-        try:
-            other_user_id = int(other_user_id)
-        except ValueError:
-            return Response({"error": "Invalid user_id"}, status=400)
+        if other_user_id:
+            try:
+                other_user_id = int(other_user_id)
+            except (TypeError, ValueError):
+                return Response({"error": "Invalid user_id"}, status=400)
+            other_user = User.objects.filter(id=other_user_id, is_active=True).first()
+        else:
+            other_user = _find_user_by_phone(phone)
 
-        if other_user_id == request.user.id:
-            return Response({"error": "You cannot chat with yourself"}, status=400)
-
-        try:
-            other_user = User.objects.get(id=other_user_id)
-        except User.DoesNotExist:
+        if not other_user:
             return Response({"error": "User not found"}, status=404)
 
-        existing = (
-            Conversation.objects
-            .filter(type=Conversation.PRIVATE)
-            .filter(members__user=request.user)
-            .filter(members__user=other_user)
-            .distinct()
-            .first()
-        )
+        if other_user.id == request.user.id:
+            return Response({"error": "You cannot chat with yourself"}, status=400)
+
+        existing = private_conversations(request.user, other_user).first()
 
         if existing:
             return Response(
                 ConversationSerializer(existing).data,
                 status=status.HTTP_200_OK
             )
+
+        if UserBlock.objects.filter(blocker=request.user, blocked=other_user).exists():
+            return Response({"error": "Unblock this user to start a chat"}, status=403)
+        if is_blocked_between(request.user.id, other_user.id):
+            # Same answer as an unknown user: don't reveal the block.
+            return Response({"error": "User not found"}, status=404)
 
         conversation = Conversation.objects.create(
             type=Conversation.PRIVATE,
@@ -267,8 +286,9 @@ class CreateGroupChatView(APIView):
                 )
 
                 users = User.objects.filter(
-                    id__in=cleaned_member_ids
-                )
+                    id__in=cleaned_member_ids,
+                    is_active=True,
+                ).exclude(id__in=blocked_ids(request.user.id))
 
                 for user in users:
                     ConversationMember.objects.get_or_create(
@@ -398,9 +418,12 @@ class AddGroupMemberView(APIView):
             return Response({"error": "Only admin can add members"}, status=403)
 
         try:
-            user = User.objects.get(id=user_id)
+            user = User.objects.get(id=user_id, is_active=True)
         except (User.DoesNotExist, ValueError, TypeError):
             return Response({"error": "User not found"}, status=404)
+
+        if is_blocked_between(request.user.id, user.id):
+            return Response({"error": "You can't add this user"}, status=403)
 
         member, created = ConversationMember.objects.get_or_create(
             conversation_id=conversation_id,
@@ -490,9 +513,10 @@ class SendMessageView(APIView):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
-        if member.is_blocked:
+        denied = send_denied_reason(request.user.id, conversation_id)
+        if denied:
             return Response(
-                {"error": "You are blocked in this chat"},
+                {"error": denied},
                 status=status.HTTP_403_FORBIDDEN,
             )
 
@@ -659,6 +683,10 @@ class EditMessageView(APIView):
                 {"error": "Message is deleted"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+
+        denied = send_denied_reason(request.user.id, message.conversation_id)
+        if denied:
+            return Response({"error": denied}, status=status.HTTP_403_FORBIDDEN)
 
         message.text = request.data.get("text", message.text)
         message.is_edited = True
@@ -832,24 +860,124 @@ class SearchUserByPhoneView(APIView):
                 status=400
             )
 
-        try:
-            user = User.objects.get(phone=phone)
-            image = getattr(user, "profile_picture", None)
-            image_url = ""
-            if image:
-                image_url = request.build_absolute_uri(image.url)
-            return Response({
-                "id": user.id,
-                "name": getattr(user, "full_name", ""),
-                "profile_picture":image_url,
-                "phone_number": getattr(user, "phone", ""),
-            })
+        user = _find_user_by_phone(phone)
 
-        except User.DoesNotExist:
+        # People who blocked me can't be found; people I blocked still can,
+        # so I'm able to unblock them.
+        if not user or UserBlock.objects.filter(
+            blocker=user, blocked=request.user
+        ).exists():
             return Response(
                 {"error": "User not found"},
                 status=404
             )
+
+        return Response({
+            "id": user.id,
+            "name": user.full_name,
+            "profile_picture": user_avatar_url(user, request),
+            "phone_number": user.public_phone,
+            "phone_hidden": user.hide_phone,
+            "is_blocked": UserBlock.objects.filter(
+                blocker=request.user, blocked=user
+            ).exists(),
+        })
+
+
+class BlockedUsersView(APIView):
+    """GET → people I blocked.  POST {"user_id": 5} → block."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        blocks = UserBlock.objects.filter(blocker=request.user).select_related("blocked")
+        return Response([
+            {
+                **UserMiniSerializer(b.blocked, context={"request": request}).data,
+                "blocked_at": b.created_at,
+            }
+            for b in blocks
+        ])
+
+    def post(self, request):
+        try:
+            target = User.objects.get(id=request.data.get("user_id"), is_active=True)
+        except (User.DoesNotExist, ValueError, TypeError):
+            return Response({"error": "User not found"}, status=404)
+
+        if target.id == request.user.id:
+            return Response({"error": "You cannot block yourself"}, status=400)
+
+        for conversation in block_user(request.user, target):
+            _notify_conversation_changed(conversation, request)
+        return Response({"success": True, "message": "User blocked successfully"})
+
+
+class UnblockUserView(APIView):
+    """DELETE /chat/blocks/<user_id>/"""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request, user_id):
+        target = User.objects.filter(id=user_id).first()
+        if not target:
+            return Response({"error": "User not found"}, status=404)
+
+        for conversation in unblock_user(request.user, target):
+            _notify_conversation_changed(conversation, request)
+        return Response({"success": True, "message": "User unblocked successfully"})
+
+
+class ReportView(APIView):
+    """POST {"user_id": 5} or {"message_id": 9} + {"reason": "spam", "details": "…"}.
+    The reported person is never told."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        reason = str(request.data.get("reason", "")).strip().lower()
+        details = str(request.data.get("details") or "").strip()[:2000]
+        message_id = request.data.get("message_id")
+        message = None
+
+        reasons = [value for value, _ in Report.REASONS]
+        if reason not in reasons:
+            return Response({"error": "Invalid reason", "reasons": reasons}, status=400)
+
+        try:
+            if message_id:
+                # Only messages the reporter can actually see.
+                message = Message.objects.select_related("sender").get(
+                    id=message_id, conversation__members__user=request.user
+                )
+                target = message.sender
+            else:
+                target = User.objects.get(
+                    id=request.data.get("user_id"), is_active=True
+                )
+        except Message.DoesNotExist:
+            return Response({"error": "Message not found"}, status=404)
+        except (User.DoesNotExist, ValueError, TypeError):
+            return Response({"error": "User not found"}, status=404)
+
+        if target.id == request.user.id:
+            return Response({"error": "You cannot report yourself"}, status=400)
+
+        # Tapping report twice doesn't create a second open report.
+        report, created = Report.objects.get_or_create(
+            reporter=request.user,
+            reported_user=target,
+            message=message,
+            status=Report.OPEN,
+            defaults={
+                "reason": reason,
+                "details": details,
+                "message_text": message.text if message else "",
+            },
+        )
+        return Response(
+            {"success": True, "report_id": report.id, "already_reported": not created},
+            status=201 if created else 200,
+        )
+
+
 class UpdateMemberNicknameView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
@@ -998,10 +1126,8 @@ class BlockPrivateUserView(APIView):
                 status=400
             )
 
-        target_member.is_blocked = True
-        target_member.blocked_by = request.user
-        target_member.save()
-        _notify_conversation_changed(conversation, request)
+        for changed in block_user(request.user, target_member.user):
+            _notify_conversation_changed(changed, request)
 
         return Response({
             "success": True,
@@ -1052,10 +1178,8 @@ class UnblockPrivateUserView(APIView):
                 status=403
             )
 
-        target_member.is_blocked = False
-        target_member.blocked_by = None
-        target_member.save()
-        _notify_conversation_changed(conversation, request)
+        for changed in unblock_user(request.user, target_member.user):
+            _notify_conversation_changed(changed, request)
 
         return Response({
             "success": True,

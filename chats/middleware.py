@@ -29,7 +29,7 @@ def get_user_from_token(token):
         if not user_id:
             return AnonymousUser()
 
-        return User.objects.get(id=user_id)
+        return User.objects.get(id=user_id, is_active=True)
 
     except (InvalidToken, TokenError, User.DoesNotExist, KeyError):
         return AnonymousUser()

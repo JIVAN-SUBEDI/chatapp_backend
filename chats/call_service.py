@@ -28,6 +28,7 @@ from .models import (
     ConversationMember,
     UserFCMToken,
 )
+from .blocks import blocked_ids
 from .realtime import notify_users, user_avatar_url, user_display_name
 
 CALL_RING_TIMEOUT = timedelta(seconds=45)
@@ -379,6 +380,8 @@ def start_call(user, conversation_id, is_video=False, request=None,
         if len(others) != 1:
             raise CallError("Private conversation must contain exactly two active members")
         receiver = others[0].user
+        if not receiver.is_active:
+            raise CallError("This account is no longer available", 410)
         if receiver_id is not None:
             try:
                 if int(receiver_id) != receiver.id:
@@ -717,6 +720,21 @@ def leave_call(user, call_id, reason="ended"):
     return {"event": "call_leave_ok", **public_call(call), "participant_status": participant.status}
 
 
+def leave_active_calls(user, conversation_ids=None):
+    """Hang up everything the user is in (before a block / account deletion)."""
+    parts = CallParticipant.objects.filter(
+        user=user, call__status__in=ACTIVE,
+        status__in=[CallParticipant.JOINED, *WAITING],
+    )
+    if conversation_ids is not None:
+        parts = parts.filter(call__conversation_id__in=conversation_ids)
+    for call_id in list(parts.values_list("call_id", flat=True)):
+        try:
+            leave_call(user, call_id)
+        except CallError:
+            pass  # ended in the meantime
+
+
 # ═════════════════════════════ ADD PEOPLE ═════════════════════════════
 def add_to_call(user, call_id, user_ids, request=None):
     wanted = []
@@ -734,8 +752,8 @@ def add_to_call(user, call_id, user_ids, request=None):
     my_convs = ConversationMember.objects.filter(user=user, is_blocked=False).values_list(
         "conversation_id", flat=True)
     allowed = set(ConversationMember.objects.filter(
-        conversation_id__in=list(my_convs), is_blocked=False
-    ).values_list("user_id", flat=True))
+        conversation_id__in=list(my_convs), is_blocked=False, user__is_active=True
+    ).values_list("user_id", flat=True)) - blocked_ids(user.id)
 
     busy, newly = [], []
     with transaction.atomic():

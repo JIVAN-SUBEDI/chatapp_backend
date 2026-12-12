@@ -4,6 +4,7 @@ import mimetypes
 from channels.generic.websocket import AsyncWebsocketConsumer
 from channels.db import database_sync_to_async
 
+from .blocks import send_denied_reason
 from .models import Conversation, ConversationMember, Message
 
 
@@ -41,6 +42,17 @@ class ChatConsumer(AsyncWebsocketConsumer):
         print(data)
         action = data.get("action", "send_message")
 
+        if action in {"send_message", "edit_message", "typing"}:
+            denied = await database_sync_to_async(send_denied_reason)(
+                self.user.id, self.conversation_id
+            )
+            if denied:
+                if action != "typing":
+                    await self.send(text_data=json.dumps({
+                        "action": "error", "error": denied, "failed_action": action,
+                    }))
+                return
+
         if action == "send_message":
             message = await self.save_message(data)
 
@@ -59,7 +71,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
                     "type": "typing_event",
                     "user": {
                         "id": self.user.id,
-                        "phone": self.user.phone,
+                        "phone": self.user.public_phone,
                     },
                     "is_typing": data.get("is_typing", False),
                 }
@@ -184,7 +196,7 @@ class ChatConsumer(AsyncWebsocketConsumer):
 
             "sender": {
                 "id": self.user.id,
-                "phone": self.user.phone,
+                "phone": self.user.public_phone,
                 "full_name": self.user.full_name or "",
                 "profile_picture": (
                     self.user.profile_picture.url

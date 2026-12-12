@@ -62,7 +62,7 @@ def notify_conversation(conversation_id, event, data, exclude_user=None,
 
 # ─────────────────────────── users ───────────────────────────
 def user_display_name(user):
-    for field in ("full_name", "name", "username", "phone"):
+    for field in ("full_name", "name", "username", "public_phone"):
         value = getattr(user, field, None)
         if value:
             return str(value)

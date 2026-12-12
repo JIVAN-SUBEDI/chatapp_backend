@@ -36,6 +36,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from . import call_service as cs
+from .blocks import blocked_ids, can_signal, send_denied_reason
 from .models import Conversation, ConversationMember, Message
 from .realtime import (
     notify_users,          # re-exported: views used to import it from here
@@ -180,6 +181,8 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
         went_offline, last_seen = await sync_to_async(_presence_disconnect)(self.uid)
         if went_offline:
             await self.save_last_seen()
+            # Someone may have been blocked since we connected.
+            self.contact_ids = await self.get_contact_ids()
             await self.broadcast_presence(False, last_seen)
         # NOTE: we do NOT end calls here. Media runs over LiveKit; a short socket
         # drop must not kill the call. The LiveKit webhook settles real drop-outs.
@@ -212,8 +215,10 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
 
         if event == "presence_query":
             ids = [str(u) for u in (payload.get("user_ids") or [])][:500]
+            hidden = {str(u) for u in await database_sync_to_async(blocked_ids)(self.uid)}
+            ids = [u for u in (ids or self.contact_ids) if u not in hidden]
             await self.send_json(self.frame("presence_state", {
-                "users": await sync_to_async(_presence_of)(ids or self.contact_ids),
+                "users": await sync_to_async(_presence_of)(ids),
             }))
             return
 
@@ -284,6 +289,8 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
         await self.push_message(message["id"])
 
     async def handle_typing(self, conv_id, p):
+        if await database_sync_to_async(send_denied_reason)(self.uid, conv_id):
+            return
         is_typing = str(p.get("is_typing", False)).lower() == "true"
         name = await self.get_user_display_name(self.uid)
         await self.fan_out(
@@ -321,6 +328,10 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
         )
 
     async def handle_edit(self, conv_id, p):
+        denied = await database_sync_to_async(send_denied_reason)(self.uid, conv_id)
+        if denied:
+            await self.send_error(denied, event="edit_message")
+            return
         result = await self.edit_message(conv_id, p.get("message_id"), p.get("text", ""))
         if "error" in result:
             await self.send_error(result["error"], event="edit_message")
@@ -439,6 +450,9 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
             await self.send_error("target_user is required", event=event)
             return
         target = str(target)
+        if not await database_sync_to_async(can_signal)(me, target):
+            await self.send_error("This user can't be called", event=event)
+            return
 
         call_id = str(
             payload.get("call_id") or payload.get("callId")
@@ -535,6 +549,8 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
         if event.get("exclude_channel") == self.channel_name:
             return
         await self.send_json(event["data"])
+        if event["data"].get("event") == "account_deleted":
+            await self.close()
 
     # Old group_send types used by existing views (kept for compatibility)
     async def conversation_created(self, event):
@@ -594,6 +610,8 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
             str(u) for u in ConversationMember.objects
             .filter(conversation_id__in=list(conv_ids))
             .exclude(user_id=self.user.id)
+            .exclude(user_id__in=blocked_ids(self.user.id))
+            .filter(user__is_active=True)
             .values_list("user_id", flat=True)
             .distinct()
         ]
@@ -630,8 +648,9 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
         ).first()
         if not member:
             raise PermissionError("You are not a member")
-        if member.is_blocked:
-            raise PermissionError("You are blocked in this chat")
+        denied = send_denied_reason(self.user.id, conversation_id)
+        if denied:
+            raise PermissionError(denied)
 
         message = Message.objects.create(
             conversation_id=conversation_id,
@@ -656,7 +675,7 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
                 "conversation_id": message.conversation_id,
                 "sender": {
                     "id": self.user.id,
-                    "phone": getattr(self.user, "phone", ""),
+                    "phone": self.user.public_phone,
                     "full_name": getattr(self.user, "full_name", "") or "",
                     "profile_picture": user_avatar_url(self.user) or None,
                 },

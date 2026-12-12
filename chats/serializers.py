@@ -7,18 +7,30 @@ from .models import (
     Message,
     MessageAttachment,
 )
+from .realtime import user_display_name
 
 User = get_user_model()
 
 
 class UserMiniSerializer(serializers.ModelSerializer):
+    # Always the public number, even for the requester's own row: these payloads
+    # are built once and broadcast to every member. Own number → /accounts/me/.
+    phone = serializers.CharField(source="public_phone", read_only=True)
+    phone_hidden = serializers.BooleanField(source="hide_phone", read_only=True)
+    is_deleted = serializers.SerializerMethodField()
+
+    def get_is_deleted(self, obj):
+        return obj.deleted_at is not None
+
     class Meta:
         model = User
         fields = [
             "id",
             "phone",
+            "phone_hidden",
             "full_name",
             "profile_picture",
+            "is_deleted",
         ]
 
 
@@ -205,18 +217,14 @@ class ConversationMemberSerializer(serializers.ModelSerializer):
     def get_display_name(self, obj):
         return (
             obj.nickname
-            or getattr(obj.user, "full_name", "")
-            or str(obj.user)
+            or user_display_name(obj.user)
         )
 
     def get_blocked_by_name(self, obj):
         if not obj.blocked_by:
             return None
 
-        return (
-            getattr(obj.blocked_by, "full_name", "")
-            or str(obj.blocked_by)
-        )
+        return user_display_name(obj.blocked_by)
 
 
 class ConversationSerializer(serializers.ModelSerializer):

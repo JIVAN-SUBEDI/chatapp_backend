@@ -2,6 +2,9 @@ from django.db import models
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseUserManager
 from django.utils import timezone
 
+DELETED_NAME = "Deleted account"
+
+
 class UserManager(BaseUserManager):
     def create_user(self, phone, full_name="", **extra_fields):
         if not phone:
@@ -31,6 +34,9 @@ class User(AbstractBaseUser, PermissionsMixin):
     bio = models.TextField(blank=True)
     profile_picture = models.ImageField(upload_to="profiles/", blank=True, null=True)
 
+    # Privacy: other people only get the last 4 digits while this is on
+    hide_phone = models.BooleanField(default=True)
+
     # OTP (store hashed otp, never store plain otp)
     otp_hash = models.CharField(max_length=128, blank=True, null=True)
     otp_expires_at = models.DateTimeField(blank=True, null=True)
@@ -39,6 +45,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     # Status
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
+    deleted_at = models.DateTimeField(blank=True, null=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -50,6 +57,16 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     def __str__(self):
         return f"{self.phone} ({self.full_name})"
+
+    @property
+    def public_phone(self) -> str:
+        """The number as OTHER people may see it. Use this, never `phone`,
+        in anything that leaves the server for someone else."""
+        if self.deleted_at:
+            return ""
+        if not self.hide_phone:
+            return self.phone
+        return f"••••{self.phone[-4:]}"
 
     def otp_is_valid_now(self) -> bool:
         return bool(self.otp_hash) and bool(self.otp_expires_at) and timezone.now() < self.otp_expires_at

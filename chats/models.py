@@ -70,6 +70,27 @@ class ConversationMember(models.Model):
 
 
 
+class UserBlock(models.Model):
+    blocker = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="blocks_made"
+    )
+    blocked = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="blocks_received"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["blocker", "blocked"], name="unique_user_block"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.blocker_id} blocked {self.blocked_id}"
+
+
 class Message(models.Model):
     TEXT = "text"
     IMAGE = "image"
@@ -228,6 +249,57 @@ class MessageAttachment(models.Model):
 
     def __str__(self):
         return f"{self.attachment_type} attachment for message {self.message_id}"
+
+
+class Report(models.Model):
+    """A user reporting a person, or one of their messages. Reviewed in /admin/."""
+    REASONS = (
+        ("spam", "Spam"),
+        ("harassment", "Harassment or bullying"),
+        ("hate", "Hate speech"),
+        ("sexual", "Sexual content"),
+        ("violence", "Violence or threats"),
+        ("scam", "Scam or fraud"),
+        ("impersonation", "Pretending to be someone else"),
+        ("other", "Other"),
+    )
+
+    OPEN = "open"
+    ACTIONED = "actioned"
+    DISMISSED = "dismissed"
+    STATUSES = (
+        (OPEN, "Open"),
+        (ACTIONED, "Action taken"),
+        (DISMISSED, "Dismissed"),
+    )
+
+    reporter = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="reports_made"
+    )
+    reported_user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="reports_received"
+    )
+    # Empty when the person was reported rather than a message.
+    message = models.ForeignKey(
+        Message, on_delete=models.SET_NULL, null=True, blank=True, related_name="reports"
+    )
+    # Copied, so editing or deleting the message doesn't remove the evidence.
+    message_text = models.TextField(blank=True)
+
+    reason = models.CharField(max_length=20, choices=REASONS)
+    details = models.TextField(blank=True)
+    status = models.CharField(
+        max_length=20, choices=STATUSES, default=OPEN, db_index=True
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Report {self.pk}: user {self.reported_user_id} ({self.reason})"
+
+
 class UserFCMToken(models.Model):
     user = models.ForeignKey(
         User,

@@ -7,6 +7,9 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from .serializers import SendOTPSerializer, VerifyOTPSerializer, CompleteSignupSerializer
 from .utils import make_signup_token,read_signup_token
+from .services import delete_account
+
+
 def jwt_tokens(user):
     refresh = RefreshToken.for_user(user)
     return {
@@ -110,6 +113,7 @@ class MeView(APIView):
             "full_name": u.full_name,
             "profile_picture":image_url,
             "bio": u.bio,
+            "hide_phone": u.hide_phone,
         })
 class EditProfileView(APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -126,6 +130,13 @@ class EditProfileView(APIView):
             "bio",
             user.bio,
         )
+
+        if "hide_phone" in request.data:
+            # Multipart sends "true" / "false" as text.
+            value = str(request.data["hide_phone"]).strip().lower()
+            if value not in {"true", "false", "1", "0"}:
+                return Response({"hide_phone": "Must be true or false."}, status=400)
+            user.hide_phone = value in {"true", "1"}
 
         if "profile_picture" in request.FILES:
             user.profile_picture = request.FILES["profile_picture"]
@@ -150,7 +161,27 @@ class EditProfileView(APIView):
                 "full_name": user.full_name,
                 "bio": user.bio,
                 "profile_picture": profile_picture_url,
+                "hide_phone": user.hide_phone,
             }
         })
+
+
+class DeleteAccountView(APIView):
+    """DELETE (or POST) {"phone": "<my full number>"} – permanent.
+    Typing the number again guards against accidental taps."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def delete(self, request):
+        typed = "".join(c for c in str(request.data.get("phone", "")) if c.isdigit())
+        mine = "".join(c for c in request.user.phone if c.isdigit())
+        if not typed or typed != mine:
+            return Response(
+                {"phone": "Enter your full phone number, with country code, to confirm."},
+                status=400,
+            )
+        delete_account(request.user, request)
+        return Response({"success": True})
+
+    post = delete
 
 
