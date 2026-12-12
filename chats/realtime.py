@@ -4,6 +4,8 @@ Shared realtime helpers used by views.py, call_service.py and consumers.py.
 Everything is pushed to the per-user group `user_<id>` that the global
 RealtimeConsumer joins, so every device of every member gets it.
 """
+import logging
+
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
 from django.conf import settings
@@ -12,6 +14,7 @@ from django.contrib.auth import get_user_model
 from .models import Conversation, ConversationMember, Message, UserFCMToken
 
 User = get_user_model()
+logger = logging.getLogger(__name__)
 
 
 def user_group(user_id):
@@ -113,7 +116,16 @@ def serialize_message(message, request=None):
 
 
 def push_new_message(message, sender, request=None, media_count=0, detected_types=None):
-    """FCM push for a new message to every other (non-blocked) member."""
+    """FCM push for a new message. Best effort: the message is already saved and
+    delivered over the socket, so a push problem must never fail the request."""
+    try:
+        _push_new_message(message, sender, request, media_count, detected_types)
+    except Exception:
+        logger.exception("Message pushes failed for message %s", message.pk)
+
+
+def _push_new_message(message, sender, request, media_count, detected_types):
+    """To every other (non-blocked) member."""
     from .firebase import send_message_push
 
     conversation = message.conversation
@@ -171,5 +183,6 @@ def push_new_message(message, sender, request=None, media_count=0, detected_type
         try:
             send_message_push(token=item.token, message_data=message_data)
         except Exception:
-            item.is_active = False
-            item.save(update_fields=["is_active"])
+            # Dead tokens are deleted inside send_message_push, so this is a
+            # server problem: keep the device.
+            logger.exception("Message push crashed for device %s", item.pk)

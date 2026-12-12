@@ -11,6 +11,7 @@ Every state change pushes realtime events to each user's devices
 All functions are synchronous (use database_sync_to_async from consumers).
 """
 import json
+import logging
 from datetime import timedelta
 
 from asgiref.sync import async_to_sync
@@ -30,6 +31,8 @@ from .models import (
 )
 from .blocks import blocked_ids
 from .realtime import notify_users, user_avatar_url, user_display_name
+
+logger = logging.getLogger(__name__)
 
 CALL_RING_TIMEOUT = timedelta(seconds=45)
 BUSY_WINDOW = timedelta(hours=6)          # ignore "joined" rows older than this
@@ -235,41 +238,58 @@ def broadcast_legacy(conversation_id, data):
     )
 
 
-def push_incoming(user_ids, call_data):
-    from .apns import send_voip_push
-    from .firebase import send_incoming_call_push
-
-    sent = 0
-    for item in UserFCMToken.objects.filter(user_id__in=list(user_ids)).iterator():
-        # One or the other: both would ring AND show a banner. FCM is the
-        # fallback when Apple refuses the VoIP push or the key is missing.
-        if item.voip_token and send_voip_push(
-            voip_token=item.voip_token, call_data=call_data
-        ):
-            sent += 1
-            continue
-        if not item.token:
-            continue
+# Pushes are best effort. Nothing below may ever raise: a missing library, key,
+# migration or a Firebase / Apple outage must not break the call itself, which
+# still rings over the socket.
+def _ring_device(device, call_data):
+    """VoIP or FCM, never both: that would ring AND show a banner. FCM is the
+    fallback when the VoIP push can't be sent."""
+    if device.voip_token:
         try:
-            send_incoming_call_push(token=item.token, call_data=call_data)
-            sent += 1
+            from .apns import send_voip_push
+
+            if send_voip_push(voip_token=device.voip_token, call_data=call_data):
+                return True
         except Exception:
-            item.is_active = False
-            item.save(update_fields=["is_active"])
-    return sent
+            logger.exception("VoIP push crashed, using FCM for device %s", device.pk)
+    if not device.token:
+        return False
+    try:
+        from .firebase import send_incoming_call_push
+
+        return bool(send_incoming_call_push(token=device.token, call_data=call_data))
+    except Exception:
+        logger.exception("Incoming call push crashed for device %s", device.pk)
+        return False
+
+
+def push_incoming(user_ids, call_data):
+    """Returns how many devices were reached."""
+    try:
+        devices = list(UserFCMToken.objects.filter(user_id__in=list(user_ids)))
+    except Exception:
+        logger.exception("Incoming call pushes skipped: can't read the push tokens")
+        return 0
+    return sum(_ring_device(device, call_data) for device in devices)
 
 
 def push_call_update(user_ids, data):
     """FCM to phones whose app may be closed: stop ringing / missed call."""
-    from .firebase import send_call_update_push
-
-    ids = [u for u in set(user_ids or []) if u]
-    if not ids:
-        return 0
     sent = 0
-    for item in UserFCMToken.objects.filter(user_id__in=ids).iterator():
-        if send_call_update_push(token=item.token, data=data):
-            sent += 1
+    try:
+        from .firebase import send_call_update_push
+
+        ids = [u for u in set(user_ids or []) if u]
+        devices = list(UserFCMToken.objects.filter(user_id__in=ids, token__isnull=False))
+    except Exception:
+        logger.exception("Call update pushes skipped")
+        return 0
+    for device in devices:
+        try:
+            if send_call_update_push(token=device.token, data=data):
+                sent += 1
+        except Exception:
+            logger.exception("Call update push crashed for device %s", device.pk)
     return sent
 
 

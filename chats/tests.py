@@ -12,6 +12,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
+from django.db import OperationalError
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -527,3 +528,51 @@ class VoipPushTests(Base):
         self.assertEqual(sent["data"], {"type": "call_missed", "call_id": "7"})
         self.assertNotIn("notification", sent)
         self.assertEqual(sent["apns"]["payload"]["aps"], {"content-available": 1})
+
+
+class PushFailureTests(Base):
+    """A push problem is logged; calls and messages keep working."""
+
+    def setUp(self):
+        super().setUp()
+        self.conv = self.private(self.a, self.b)
+        self.device = UserFCMToken.objects.create(
+            user=self.b, token="f1", voip_token=V1, platform="ios", is_active=True)
+
+    def call_and_message(self):
+        with patch("builtins.print"):
+            start = self.api(self.a).post(
+                "/api/chat/calls/start/", {"conversation_id": self.conv}, format="json")
+            self.assertEqual(start.status_code, 201, start.data)
+            url = f"/api/chat/calls/{CallSession.objects.latest('id').id}/status/"
+            for user, action in ((self.b, "accept"), (self.a, "ended")):
+                res = self.api(user).post(url, {"action": action}, format="json")
+                self.assertEqual(res.status_code, 200, res.data)
+            self.assertEqual(self.send(self.a, self.conv).status_code, 201)
+        return start.data["push_sent"]
+
+    def test_push_table_not_migrated(self):
+        error = OperationalError("no such column: voip_token")
+        with patch.object(UserFCMToken, "objects") as objects, self.assertLogs("chats", "ERROR"):
+            objects.filter.side_effect = error
+            self.assertEqual(self.call_and_message(), 0)
+
+    def test_everything_crashes(self):
+        boom = RuntimeError("boom")
+        with patch("chats.apns.send_voip_push", side_effect=boom), \
+                patch("chats.firebase.send_incoming_call_push", side_effect=boom), \
+                patch("chats.firebase.send_call_update_push", side_effect=boom), \
+                patch("chats.firebase.send_message_push", side_effect=boom), \
+                self.assertLogs("chats", "ERROR"):
+            self.assertEqual(self.call_and_message(), 0)
+        self.device.refresh_from_db()
+        self.assertTrue(self.device.is_active)      # not the device's fault
+
+    def test_voip_module_missing_still_sends_banner(self):
+        with patch.dict("sys.modules", {"chats.apns": None}), \
+                patch("chats.firebase.send_incoming_call_push", return_value="id") as banner, \
+                patch("chats.firebase.send_call_update_push"), \
+                patch("chats.firebase.send_message_push"), \
+                self.assertLogs("chats", "ERROR"):
+            self.assertEqual(self.call_and_message(), 1)
+        banner.assert_called_once()
