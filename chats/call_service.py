@@ -236,10 +236,20 @@ def broadcast_legacy(conversation_id, data):
 
 
 def push_incoming(user_ids, call_data):
+    from .apns import send_voip_push
     from .firebase import send_incoming_call_push
 
     sent = 0
     for item in UserFCMToken.objects.filter(user_id__in=list(user_ids)).iterator():
+        # One or the other: both would ring AND show a banner. FCM is the
+        # fallback when Apple refuses the VoIP push or the key is missing.
+        if item.voip_token and send_voip_push(
+            voip_token=item.voip_token, call_data=call_data
+        ):
+            sent += 1
+            continue
+        if not item.token:
+            continue
         try:
             send_incoming_call_push(token=item.token, call_data=call_data)
             sent += 1

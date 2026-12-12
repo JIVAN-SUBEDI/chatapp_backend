@@ -1,6 +1,7 @@
 # firebase.py
 
 import os
+import time
 from datetime import timedelta
 
 import firebase_admin
@@ -111,6 +112,10 @@ def delete_bad_fcm_token(token):
 # INCOMING CALL PUSH
 # ============================================================
 
+# A call push should not arrive minutes later.
+CALL_PUSH_TTL = timedelta(seconds=45)
+
+
 def send_incoming_call_push(*, token, call_data):
 
     print("")
@@ -189,14 +194,37 @@ def send_incoming_call_push(*, token, call_data):
         message = messaging.Message(
             token=str(token),
 
-            # Data-only message is intentional for incoming calls.
+            # Data-only on Android: the background handler rings natively.
+            # Never add a top-level notification here, it would replace that
+            # with a plain system notification.
             data=data,
 
             android=messaging.AndroidConfig(
                 priority="high",
 
-                # Call should not arrive minutes later.
-                ttl=timedelta(seconds=45),
+                ttl=CALL_PUSH_TTL,
+            ),
+
+            # iOS drops data-only pushes while locked / in the background, so
+            # it gets a banner with sound. Android ignores this section.
+            # Stopgap until PushKit VoIP pushes + CallKit.
+            apns=messaging.APNSConfig(
+                headers={
+                    "apns-priority": "10",
+                    "apns-push-type": "alert",
+                    "apns-expiration": str(
+                        int(time.time() + CALL_PUSH_TTL.total_seconds())
+                    ),
+                },
+                payload=messaging.APNSPayload(
+                    aps=messaging.Aps(
+                        alert=messaging.ApsAlert(
+                            title="Incoming call",
+                            body=f"{data['caller_name'] or 'Someone'} is calling you…",
+                        ),
+                        sound="default",
+                    ),
+                ),
             ),
         )
 
@@ -495,6 +523,15 @@ def send_call_update_push(*, token, data):
             android=messaging.AndroidConfig(
                 priority="high",
                 ttl=timedelta(minutes=10),
+            ),
+            # Without content-available iOS never hands this to an app in the
+            # background, and the CallKit ring would go on after a hang-up.
+            # Silent: no alert or sound. Android ignores this section.
+            apns=messaging.APNSConfig(
+                headers={"apns-priority": "5", "apns-push-type": "background"},
+                payload=messaging.APNSPayload(
+                    aps=messaging.Aps(content_available=True),
+                ),
             ),
         )
         response = messaging.send(message)

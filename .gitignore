@@ -19,6 +19,7 @@ db.sqlite3
 # Firebase
 .firebase/
 chats/firebase_chat.json
+*.p8
 firebase-debug.log
 
 # Media uploads

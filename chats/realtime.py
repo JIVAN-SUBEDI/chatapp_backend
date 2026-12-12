@@ -165,7 +165,9 @@ def push_new_message(message, sender, request=None, media_count=0, detected_type
         .exclude(user=sender)
         .values_list("user_id", flat=True)
     )
-    for item in UserFCMToken.objects.filter(user_id__in=receiver_ids, is_active=True).iterator():
+    for item in UserFCMToken.objects.filter(
+        user_id__in=receiver_ids, is_active=True, token__isnull=False
+    ).iterator():
         try:
             send_message_push(token=item.token, message_data=message_data)
         except Exception:

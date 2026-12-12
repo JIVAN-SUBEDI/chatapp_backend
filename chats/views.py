@@ -1,5 +1,6 @@
 import json
 import mimetypes
+import re
 from datetime import timedelta
 
 from asgiref.sync import async_to_sync
@@ -26,6 +27,7 @@ from .blocks import (
     send_denied_reason,
     unblock_user,
 )
+from .devices import delete_tokens, save_tokens
 from .models import (
     CallParticipant,
     CallSession,
@@ -35,7 +37,6 @@ from .models import (
     MessageAttachment,
     Report,
     UserBlock,
-    UserFCMToken,
 )
 from .realtime import (
     notify_conversation,
@@ -1190,27 +1191,40 @@ class SaveFCMTokenView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
+        """{"token": …} and/or {"voip_token": …} (iPhone), + platform, device_id."""
         token = request.data.get("token")
-        device_id = request.data.get("device_id")
-        platform = request.data.get("platform")
+        voip_token = str(request.data.get("voip_token") or "").strip().lower()
 
-        if not token:
+        if not token and not voip_token:
             return Response(
-                {"error": "token is required"},
+                {"error": "token or voip_token is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if voip_token and not re.fullmatch(r"[0-9a-f]{64,200}", voip_token):
+            return Response(
+                {"error": "voip_token must be a hex string"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
-        UserFCMToken.objects.update_or_create(
-            token=token,
-            defaults={
-                "user": request.user,
-                "device_id": device_id,
-                "platform": platform,
-                "is_active": True,
-            },
+        save_tokens(
+            request.user,
+            token=token or None,
+            voip_token=voip_token or None,
+            device_id=request.data.get("device_id") or None,
+            platform=request.data.get("platform"),
         )
-
         return Response({"success": True})
+
+    def delete(self, request):
+        """Logout. Send any of token, voip_token, device_id of this phone."""
+        voip_token = str(request.data.get("voip_token") or "").strip().lower()
+        deleted = delete_tokens(
+            request.user,
+            token=request.data.get("token"),
+            voip_token=voip_token,
+            device_id=request.data.get("device_id"),
+        )
+        return Response({"success": True, "deleted": deleted})
 
 
 

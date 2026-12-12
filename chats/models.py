@@ -306,7 +306,10 @@ class UserFCMToken(models.Model):
         on_delete=models.CASCADE,
         related_name="fcm_tokens",
     )
-    token = models.TextField(unique=True)
+    # Empty only while an iPhone has sent its VoIP token but not yet this one.
+    token = models.TextField(unique=True, null=True, blank=True)
+    # iPhones with a CallKit build: rings through Apple directly, see apns.py
+    voip_token = models.CharField(max_length=255, unique=True, null=True, blank=True)
     device_id = models.CharField(max_length=255, blank=True, null=True)
     platform = models.CharField(max_length=30, blank=True, null=True)
     is_active = models.BooleanField(default=True)

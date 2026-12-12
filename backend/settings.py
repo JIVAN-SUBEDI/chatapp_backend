@@ -255,6 +255,18 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 FIREBASE_CREDENTIALS = BASE_DIR / "chats/firebase_chat.json"
 
 # =========================
+# APPLE VOIP PUSH (iPhone call ringing)
+# =========================
+
+# The .p8 file is a secret: copy it to the server by hand, never commit it.
+APNS_KEY_ID = os.getenv("APNS_KEY_ID", "UP862PDRX8")
+APNS_TEAM_ID = os.getenv("APNS_TEAM_ID", "S63RJ2SBPM")
+APNS_BUNDLE_ID = os.getenv("APNS_BUNDLE_ID", "com.johnworkspace.hiddenly")
+APNS_KEY_PATH = os.getenv(
+    "APNS_KEY_PATH", str(BASE_DIR / f"chats/AuthKey_{APNS_KEY_ID}.p8")
+)
+
+# =========================
 # TWILIO
 # =========================
 

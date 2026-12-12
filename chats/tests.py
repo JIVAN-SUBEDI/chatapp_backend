@@ -1,17 +1,25 @@
 import json
 import tempfile
+import time
 from unittest.mock import patch
 
+import httpx
+import jwt
 from asgiref.sync import async_to_sync
 from channels.db import database_sync_to_async
 from channels.testing import WebsocketCommunicator
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
-from django.test import TransactionTestCase, override_settings
+from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .consumers import ChatConsumer
+from . import apns
+from . import call_service as cs
+from .firebase import send_call_update_push, send_incoming_call_push
 from .models import (
     CallParticipant,
     CallSession,
@@ -322,3 +330,200 @@ class ReportTests(Base):
         url = "/admin/chats/report/"
         self.assertContains(self.client.get(url), "Bina")
         self.assertEqual(self.client.get(f"{url}{Report.objects.get().id}/change/").status_code, 200)
+
+
+class IncomingCallPushTests(SimpleTestCase):
+    def test_android_is_data_only_and_ios_gets_a_banner(self):
+        call = {"call_id": 7, "conversation_id": 3, "caller_id": 1,
+                "caller_name": "Asha", "call_type": "video", "is_video_call": True}
+        with patch("builtins.print"), patch("chats.firebase.init_firebase"), \
+                patch("chats.firebase.messaging.send", return_value="id") as send:
+            self.assertEqual(send_incoming_call_push(token="t", call_data=call), "id")
+
+        # What really goes over the wire to FCM.
+        sent = json.loads(str(send.call_args.args[0]))
+        self.assertNotIn("notification", sent)
+        self.assertEqual(sent["android"], {"priority": "high", "ttl": "45s"})
+        self.assertEqual(sent["data"], {
+            "type": "incoming_call", "call_id": "7", "call_uuid": "",
+            "conversation_id": "3", "caller_id": "1", "caller_name": "Asha",
+            "caller_avatar": "", "conversation_name": "", "call_type": "video",
+            "is_video_call": "true", "is_video": "true", "is_group": "false", "avatar": "",
+        })
+        headers = sent["apns"]["headers"]
+        self.assertEqual((headers["apns-priority"], headers["apns-push-type"]), ("10", "alert"))
+        self.assertAlmostEqual(int(headers["apns-expiration"]), time.time() + 45, delta=5)
+        self.assertEqual(sent["apns"]["payload"]["aps"], {
+            "alert": {"title": "Incoming call", "body": "Asha is calling you…"},
+            "sound": "default",
+        })
+
+
+REAL_CLIENT = httpx.Client
+V1, V2 = "a1" * 32, "b2" * 32
+
+
+class PushTokenTests(Base):
+    def save(self, user, **data):
+        res = self.api(user).post("/api/chat/fcm-token/", data, format="json")
+        self.assertEqual(res.status_code, 200, res.data)
+
+    def rows(self):
+        return sorted(
+            UserFCMToken.objects.values_list("user__full_name", "token", "voip_token"), key=str)
+
+    def test_paired_in_either_order(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1.upper(), platform="ios")
+        self.save(self.b, voip_token=V2, platform="ios")
+        self.save(self.b, token="f2", platform="ios", device_id="B")
+        self.assertEqual(self.rows(), [("Asha", "f1", V1), ("Bina", "f2", V2)])
+        # App start posts both again: nothing changes.
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.assertEqual(self.rows(), [("Asha", "f1", V1), ("Bina", "f2", V2)])
+
+    def test_never_paired_with_android(self):
+        self.save(self.a, token="droid", platform="android", device_id="X")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.assertEqual(self.rows(), [("Asha", "droid", None), ("Asha", None, V1)])
+
+    def test_new_fcm_token_on_same_iphone_keeps_voip(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.save(self.a, token="f2", platform="ios", device_id="A")
+        self.assertEqual(self.rows(), [("Asha", "f1", None), ("Asha", "f2", V1)])
+
+    def test_two_iphones(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.save(self.a, token="f2", platform="ios", device_id="B")
+        self.save(self.a, voip_token=V2, platform="ios")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.assertEqual(self.rows(), [("Asha", "f1", V1), ("Asha", "f2", V2)])
+
+    def test_other_user_logs_in_on_the_phone(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.save(self.b, token="f2", platform="ios", device_id="A")
+        self.assertEqual(self.rows(), [("Asha", "f1", None), ("Bina", "f2", None)])
+        self.save(self.b, voip_token=V1, platform="ios")
+        self.assertEqual(self.rows(), [("Asha", "f1", None), ("Bina", "f2", V1)])
+
+    def test_voip_token_moves_to_a_user_without_devices(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1, platform="ios")
+        self.save(self.b, voip_token=V1, platform="ios")
+        self.assertEqual(self.rows(), [("Asha", "f1", None), ("Bina", None, V1)])
+
+    def test_logout_and_validation(self):
+        self.save(self.a, token="f1", platform="ios", device_id="A")
+        self.save(self.a, voip_token=V1, platform="ios")
+        url = "/api/chat/fcm-token/"
+        self.api(self.b).delete(url, {"voip_token": V1}, format="json")
+        self.assertEqual(len(self.rows()), 1)
+        self.api(self.a).delete(url, {"voip_token": V1}, format="json")
+        self.assertEqual(self.rows(), [])
+        for bad in ({}, {"voip_token": "../x"}, {"voip_token": "zz" * 32}):
+            self.assertEqual(self.api(self.a).post(url, bad, format="json").status_code, 400)
+
+
+class VoipPushTests(Base):
+    CALL = {"call_id": 7, "conversation_id": 3, "caller_name": "Asha",
+            "is_video_call": True, "is_group_call": False}
+
+    def setUp(self):
+        super().setUp()
+        key = ec.generate_private_key(ec.SECP256R1())
+        self.public = key.public_key()
+        with tempfile.NamedTemporaryFile(suffix=".p8", delete=False) as f:
+            f.write(key.private_bytes(
+                serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption()))
+        for p in (override_settings(APNS_KEY_PATH=f.name),
+                  patch("chats.apns.httpx.Client", self.client_factory),
+                  patch("builtins.print")):
+            p.enable() if hasattr(p, "enable") else p.start()
+            self.addCleanup(p.disable if hasattr(p, "disable") else p.stop)
+        self.fcm = patch("chats.firebase.send_incoming_call_push").start()
+        self.addCleanup(patch.stopall)
+        apns._forget_provider_token()
+        self.requests, self.answers = [], {}
+        UserFCMToken.objects.create(user=self.b, token="f1", voip_token=V1, platform="ios")
+
+    def client_factory(self, **kwargs):
+        self.assertTrue(kwargs.pop("http2"))
+
+        def apple(request):
+            self.requests.append(request)
+            status, reason = self.answers.get(request.url.host, (200, ""))
+            return httpx.Response(status, json={"reason": reason} if reason else None)
+        return REAL_CLIENT(transport=httpx.MockTransport(apple), **kwargs)
+
+    def test_request_matches_the_spec(self):
+        with self.assertNoLogs("chats.apns", "ERROR"):
+            cs.push_incoming([self.b.id], self.CALL)
+        request, = self.requests
+        self.assertEqual(str(request.url), f"https://api.push.apple.com/3/device/{V1}")
+        h = request.headers
+        self.assertEqual(
+            (h["apns-topic"], h["apns-push-type"], h["apns-priority"], h["apns-expiration"]),
+            ("com.johnworkspace.hiddenly.voip", "voip", "10", "0"))
+        token = h["authorization"].removeprefix("bearer ")
+        self.assertEqual(jwt.get_unverified_header(token)["kid"], "UP862PDRX8")
+        self.assertEqual(
+            jwt.decode(token, self.public, algorithms=["ES256"])["iss"], "S63RJ2SBPM")
+        self.assertEqual(json.loads(request.content), {
+            "type": "call_invite", "call_id": "7", "conversation_id": "3",
+            "caller_name": "Asha", "title": "Asha", "is_video": True,
+            "is_group": False, "avatar": "",
+        })
+        self.fcm.assert_not_called()          # no banner on top of the ring
+        cs.push_incoming([self.b.id], self.CALL)
+        self.assertEqual(self.requests[1].headers["authorization"], h["authorization"])
+
+    def test_group_title(self):
+        cs.push_incoming([self.b.id], {
+            **self.CALL, "is_group_call": True, "conversation_name": "Family"})
+        body = json.loads(self.requests[0].content)
+        self.assertEqual((body["title"], body["caller_name"], body["is_group"]),
+                         ("Family", "Asha", True))
+
+    def test_development_build_uses_sandbox(self):
+        self.answers["api.push.apple.com"] = (400, "BadDeviceToken")
+        cs.push_incoming([self.b.id], self.CALL)
+        self.assertEqual(self.requests[1].url.host, "api.development.push.apple.com")
+        self.fcm.assert_not_called()
+        self.assertTrue(UserFCMToken.objects.filter(voip_token=V1).exists())
+
+    def test_dead_token_is_deleted_and_banner_used(self):
+        self.answers["api.push.apple.com"] = (410, "Unregistered")
+        with self.assertLogs("chats.apns", "ERROR"):
+            cs.push_incoming([self.b.id], self.CALL)
+        self.assertEqual(UserFCMToken.objects.get().voip_token, None)
+        self.assertEqual(self.fcm.call_args.kwargs["token"], "f1")
+
+    def test_missing_key_or_wrong_topic_falls_back_but_keeps_token(self):
+        with self.assertLogs("chats.apns", "ERROR"), \
+                override_settings(APNS_KEY_PATH="missing.p8"):
+            cs.push_incoming([self.b.id], self.CALL)
+        self.answers["api.push.apple.com"] = (400, "DeviceTokenNotForTopic")
+        with self.assertLogs("chats.apns", "ERROR"):
+            cs.push_incoming([self.b.id], self.CALL)
+        self.assertEqual(self.fcm.call_count, 2)
+        self.assertEqual(UserFCMToken.objects.get().voip_token, V1)
+
+    def test_other_devices_still_use_fcm(self):
+        UserFCMToken.objects.create(user=self.b, token="droid", platform="android")
+        UserFCMToken.objects.create(user=self.b, token="old-ios", platform="ios")
+        cs.push_incoming([self.b.id], self.CALL)
+        self.assertEqual({c.kwargs["token"] for c in self.fcm.call_args_list}, {"droid", "old-ios"})
+
+    def test_call_over_reaches_iphone_in_background(self):
+        with patch("chats.firebase.init_firebase"), \
+                patch("chats.firebase.messaging.send") as send:
+            send_call_update_push(token="f1", data={"type": "call_missed", "call_id": 7})
+        sent = json.loads(str(send.call_args.args[0]))
+        self.assertEqual(sent["data"], {"type": "call_missed", "call_id": "7"})
+        self.assertNotIn("notification", sent)
+        self.assertEqual(sent["apns"]["payload"]["aps"], {"content-available": 1})
