@@ -60,7 +60,8 @@ class CallError(Exception):
 def get_call(call_id, lock=False):
     qs = CallSession.objects.select_related("conversation", "caller", "receiver")
     if lock:
-        qs = qs.select_for_update()
+        # Only the call row: Postgres can't lock through the optional receiver.
+        qs = qs.select_for_update(of=("self",))
     value = str(call_id or "").strip()
     if not value:
         return None

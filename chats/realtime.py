@@ -148,6 +148,8 @@ def _push_new_message(message, sender, request, media_count, detected_types):
         body = "Sent a video"
     elif message.message_type == Message.AUDIO:
         body = "Sent an audio"
+    elif message.message_type == Message.REACTION:
+        body = f"Reacted {message.reaction or ''} to a message"
     else:
         body = "Sent a file"
 

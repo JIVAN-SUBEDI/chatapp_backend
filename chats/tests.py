@@ -1,3 +1,4 @@
+import io
 import json
 import tempfile
 import time
@@ -12,7 +13,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
-from django.db import OperationalError
+from django.core.management import call_command
+from django.db import OperationalError, connection
 from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -601,3 +603,149 @@ class PushFailureTests(Base):
                 self.assertLogs("chats", "ERROR"):
             self.assertEqual(self.call_and_message(), 1)
         banner.assert_called_once()
+
+
+class ChatListTests(Base):
+    def row(self, user, conv):
+        rows = self.api(user).get("/api/chat/conversations/").data
+        return next(r for r in rows if r["id"] == conv)
+
+    def unread(self, user, conv):
+        return self.row(user, conv)["unread_count"]
+
+    def react(self, user, conv, message_id):
+        return self.api(user).post(f"/api/chat/conversations/{conv}/send/", {
+            "message_type": "reaction", "reaction": "\U0001F44D", "reaction_to": message_id,
+        }, format="json")
+
+    def test_react_without_socket(self):
+        conv, other = self.private(self.a, self.b), self.private(self.a, self.c)
+        target = self.send(self.a, conv, "hello").data["id"]
+        secret = self.send(self.a, other, "secret").data["id"]
+        UserFCMToken.objects.create(user=self.a, token="f1", platform="android")
+        with patch("chats.views.notify_conversation") as notify, \
+                patch("chats.firebase.send_message_push") as push:
+            res = self.react(self.b, conv, target)
+        self.assertEqual(res.status_code, 201, res.data)
+        for data in (res.data, notify.call_args.args[2]):
+            self.assertEqual(
+                (data["message_type"], data["reaction"], data["reaction_to"]),
+                ("reaction", "\U0001F44D", target))
+        self.assertEqual(push.call_args.kwargs["message_data"]["body"],
+                         "Reacted \U0001F44D to a message")
+
+        # A message from a chat I'm not in, a deleted one, or nonsense.
+        self.delete(self.a, target)
+        for bad in (secret, target, 999999, "abc"):
+            res = self.react(self.b, conv, bad)
+            self.assertEqual(res.status_code, 404, bad)
+            self.assertNotIn("secret", str(res.data))
+        self.assertEqual(self.react(self.b, conv, None).status_code, 400)
+        self.assertEqual(self.send(self.b, conv, "").status_code, 400)
+
+    def delete(self, user, message_id):
+        res = self.api(user).delete(f"/api/chat/messages/{message_id}/delete/")
+        self.assertEqual(res.status_code, 200)
+
+    def test_preview(self):
+        conv = self.private(self.a, self.b)
+        self.assertIsNone(self.row(self.b, conv)["last_message"])
+        one = self.send(self.a, conv, "one").data["id"]
+        two = self.send(self.a, conv, "two").data["id"]
+        self.react(self.b, conv, two)
+        self.assertEqual(self.row(self.b, conv)["last_message"]["text"], "two")
+        self.delete(self.a, two)
+        self.assertEqual(self.row(self.b, conv)["last_message"]["text"], "one")
+        self.delete(self.a, one)
+        last = self.row(self.b, conv)["last_message"]
+        self.assertEqual((last["id"], last["is_deleted"], last["text"]), (two, True, ""))
+
+    def test_unread_count(self):
+        conv, other = self.private(self.a, self.b), self.private(self.c, self.b)
+        ids = [self.send(self.a, conv, str(i)).data["id"] for i in range(5)]
+        self.send(self.c, other)
+        self.assertEqual((self.unread(self.b, conv), self.unread(self.b, other)), (5, 1))
+        self.assertEqual(self.unread(self.a, conv), 0)          # own messages
+
+        self.delete(self.a, ids[4])
+        self.assertEqual(self.unread(self.b, conv), 4)
+        self.api(self.b).post(f"/api/chat/messages/{ids[1]}/read/")
+        self.assertEqual(self.unread(self.b, conv), 2)
+        self.api(self.b).post(f"/api/chat/conversations/{conv}/read/")
+        self.assertEqual(self.unread(self.b, conv), 0)
+        self.react(self.a, conv, ids[0])
+        self.assertEqual(self.unread(self.b, conv), 0)          # reactions
+        self.assertEqual(self.unread(self.b, other), 1)
+
+        self.send(self.a, conv)
+        started = self.api(self.b).post(
+            "/api/chat/private/start/", {"user_id": self.a.id}, format="json")
+        self.assertEqual((started.status_code, started.data["unread_count"]), (200, 1))
+        self.send(self.b, conv)                                 # replying = read
+        self.assertEqual(self.unread(self.b, conv), 0)
+
+    def test_old_gaps_dont_leave_a_badge(self):
+        # Older app builds marked only the one message they were told about.
+        conv = self.private(self.a, self.b)
+        last = [self.send(self.a, conv).data["id"] for _ in range(3)][-1]
+        Message.objects.get(pk=last).read_by.add(self.b)
+        self.assertEqual(self.unread(self.b, conv), 0)
+
+    def test_new_group_member_starts_at_zero(self):
+        group = self.group(self.a, self.b)
+        self.send(self.a, group)
+        res = self.api(self.a).post(
+            f"/api/chat/groups/{group}/add-member/", {"user_id": self.c.id}, format="json")
+        self.assertIn(res.status_code, (200, 201), res)
+        self.assertEqual((self.unread(self.b, group), self.unread(self.c, group)), (1, 0))
+        self.send(self.a, group)
+        self.assertEqual((self.unread(self.b, group), self.unread(self.c, group)), (2, 1))
+
+    def test_count_is_never_broadcast(self):
+        with patch("chats.views.notify_users") as users, \
+                patch("chats.views.notify_conversation") as members:
+            group = self.group(self.a, self.b)
+            self.api(self.a).patch(
+                f"/api/chat/groups/{group}/update/", {"name": "New"}, format="json")
+            self.private(self.a, self.b)
+        calls = users.call_args_list + members.call_args_list
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertNotIn("unread_count", str(calls))
+
+
+class CheckDataTests(Base):
+    def run_check(self):
+        out = io.StringIO()
+        call_command("check_data", stdout=out, no_color=True)
+        return out.getvalue()
+
+    def test_finds_what_postgres_refuses(self):
+        self.assertIn("No problems found", self.run_check())
+        if connection.vendor != "sqlite":
+            return
+        bad = Message.objects.create(
+            conversation_id=self.private(self.a, self.b), sender=self.a,
+            text="a\x00b", reaction="x" * 31)
+        out = self.run_check()
+        self.assertIn(f"reaction longer than 30, ids [{bad.id}]", out)
+        self.assertIn(f"text has a NUL character, ids [{bad.id}]", out)
+        self.assertIn("2 problem(s)", out)
+
+    def test_dump_and_load_keep_ids_and_read_marks(self):
+        conv = self.private(self.a, self.b)
+        sent = self.send(self.a, conv).data["id"]
+        self.api(self.b).post(f"/api/chat/messages/{sent}/read/")
+        before = self.run_check()
+        stamp = Message.objects.get(pk=sent).updated_at
+        path = tempfile.mkdtemp() + "/data.json"
+        call_command("dumpdata", exclude=[
+            "contenttypes", "auth.permission", "admin", "sessions"], output=path, verbosity=0)
+        call_command("flush", interactive=False, verbosity=0)
+        self.assertEqual(User.objects.count(), 0)
+        call_command("loaddata", path, verbosity=0)
+        self.assertEqual(self.run_check(), before)
+        message = Message.objects.get(pk=sent)
+        self.assertEqual(message.sender_id, self.a.id)
+        self.assertLess(abs((message.updated_at - stamp).total_seconds()), 0.002)
+        self.assertTrue(message.read_by.filter(pk=self.b.pk).exists())
+        self.assertEqual(self.send(self.a, conv).status_code, 201)

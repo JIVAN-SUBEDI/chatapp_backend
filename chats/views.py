@@ -46,6 +46,7 @@ from .realtime import (
     user_display_name,
 )
 from .serializers import ConversationSerializer, MessageSerializer, UserMiniSerializer
+from .unread import with_unread_count
 
 User = get_user_model()
 
@@ -127,9 +128,10 @@ class MyConversationsView(generics.ListAPIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
-        return Conversation.objects.filter(
+        conversations = Conversation.objects.filter(
             members__user=self.request.user
         ).distinct().order_by("-updated_at")
+        return with_unread_count(conversations, self.request.user)
 
 
 class StartPrivateChatView(APIView):
@@ -158,7 +160,9 @@ class StartPrivateChatView(APIView):
         if other_user.id == request.user.id:
             return Response({"error": "You cannot chat with yourself"}, status=400)
 
-        existing = private_conversations(request.user, other_user).first()
+        existing = with_unread_count(
+            private_conversations(request.user, other_user), request.user
+        ).first()
 
         if existing:
             return Response(
@@ -531,9 +535,35 @@ class SendMessageView(APIView):
         text = str(request.data.get("text", "")).strip()
         requested_type = request.data.get("message_type")
 
-        if not text and not uploaded_files:
+        # The app reacts through here when its socket is down.
+        reaction = str(request.data.get("reaction") or "").strip()
+        reaction_to = request.data.get("reaction_to") or None
+
+        if not text and not uploaded_files and not (reaction and reaction_to):
             return Response(
                 {"error": "Text or at least one media file is required"},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if reaction_to:
+            # Must be in this chat: the response quotes the message's text.
+            try:
+                found = Message.objects.filter(
+                    pk=reaction_to, conversation_id=conversation_id, is_deleted=False
+                ).exists()
+            except (TypeError, ValueError):
+                found = False
+            if not found:
+                return Response(
+                    {"error": "Message not found"},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
+            if not text and not uploaded_files:
+                requested_type = Message.REACTION
+
+        if len(reaction) > 30:
+            return Response(
+                {"error": "reaction is too long"},
                 status=status.HTTP_400_BAD_REQUEST,
             )
 
@@ -573,8 +603,8 @@ class SendMessageView(APIView):
                         else None
                     ),
                     reply_to_id=request.data.get("reply_to") or None,
-                    reaction_to_id=request.data.get("reaction_to") or None,
-                    reaction=request.data.get("reaction") or None,
+                    reaction_to_id=reaction_to,
+                    reaction=reaction or None,
                 )
 
                 if len(uploaded_files) > 1:

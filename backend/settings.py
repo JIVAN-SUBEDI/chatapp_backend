@@ -110,23 +110,39 @@ AUTH_USER_MODEL = "accounts.User"
 # DATABASE
 # =========================
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
-        "OPTIONS": {
-            # SQLite allows one writer at a time. Without these, two requests
-            # writing together fail with "database is locked".
-            "timeout": 20,                      # seconds to wait for our turn
-            # Queue at the start of a transaction. By default SQLite queues at
-            # the first write, and if we already read something it fails at
-            # once, ignoring the timeout.
-            "transaction_mode": "IMMEDIATE",
-            # WAL: readers don't block the writer. Needs a local disk.
-            "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
-        },
+# False = the db.sqlite3 file, True = Postgres.
+# Turn on only after the data has been moved, then restart.
+USE_POSTGRES = True
+
+if USE_POSTGRES:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": "hiddenly",
+            "USER": "hiddenly",
+            "PASSWORD": "justfuckoff",
+            "HOST": "127.0.0.1",
+            "PORT": "5432",
+        }
     }
-}
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": BASE_DIR / "db.sqlite3",
+            "OPTIONS": {
+                # SQLite allows one writer at a time. Without these, two requests
+                # writing together fail with "database is locked".
+                "timeout": 20,                      # seconds to wait for our turn
+                # Queue at the start of a transaction. By default SQLite queues at
+                # the first write, and if we already read something it fails at
+                # once, ignoring the timeout.
+                "transaction_mode": "IMMEDIATE",
+                # WAL: readers don't block the writer. Needs a local disk.
+                "init_command": "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+            },
+        }
+    }
 
 # =========================
 # REST FRAMEWORK

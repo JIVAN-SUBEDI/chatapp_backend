@@ -8,6 +8,7 @@ from .models import (
     MessageAttachment,
 )
 from .realtime import user_display_name
+from .unread import last_visible_message
 
 User = get_user_model()
 
@@ -275,14 +276,16 @@ class ConversationSerializer(serializers.ModelSerializer):
 
         return url
 
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Personal, so only there when the view asked for it with
+        # with_unread_count(). Other payloads are broadcast to every member.
+        if hasattr(obj, "unread_count"):
+            data["unread_count"] = obj.unread_count
+        return data
+
     def get_last_message(self, obj):
-        message = (
-            obj.messages
-            .filter(is_deleted=False)
-            .select_related("sender")
-            .prefetch_related("attachments")
-            .last()
-        )
+        message = last_visible_message(obj)
 
         if not message:
             return None
