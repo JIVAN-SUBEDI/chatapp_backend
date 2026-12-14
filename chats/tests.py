@@ -19,6 +19,8 @@ from django.test import SimpleTestCase, TransactionTestCase, override_settings
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from accounts.phones import country_code
+
 from .consumers import ChatConsumer
 from . import apns
 from . import call_service as cs
@@ -101,6 +103,36 @@ class HiddenPhoneTests(Base):
         res = bob.post("/api/chat/private/start/", {"phone": A}, format="json")
         self.assertEqual(res.status_code, 201)
         self.assertNotIn(A, json.dumps(res.data, default=str))
+
+    def test_country_code_is_optional_at_home(self):
+        indian = User.objects.create_user("+919811111111", "Ira")   # A's digits
+        american = User.objects.create_user("+14155550123", "Amy")
+
+        def find(me, typed):
+            return self.api(me).get("/api/chat/search-user/", {"phone": typed}).data.get("id")
+
+        for typed in ("9811111111", "981-111 1111", "09811111111", A, A[1:], "009779811111111"):
+            self.assertEqual(find(self.b, typed), self.a.id, typed)
+        # The same digits mean someone else in India.
+        other = User.objects.create_user("+919899999999", "Om")
+        self.assertEqual(find(other, "9811111111"), indian.id)
+        self.assertEqual(find(other, A), self.a.id)
+        self.assertEqual(find(self.b, "+919811111111"), indian.id)
+        # Abroad without its code, a wrong code, or part of a number: nobody.
+        for typed in ("4155550123", "+919822222222", "11111111", "1111", "+", "abc"):
+            self.assertIsNone(find(self.b, typed), typed)
+        self.assertEqual(find(self.b, "+14155550123"), american.id)
+
+        res = self.api(self.b).post(
+            "/api/chat/private/start/", {"phone": "9811111111"}, format="json")
+        self.assertEqual(res.status_code, 201)
+        self.assertIn(self.a.id, [m["user"]["id"] for m in res.data["members"]])
+
+    def test_country_code(self):
+        for phone, code in ((A, "977"), ("+919811111111", "91"), ("+14155550123", "1"),
+                            ("+79161234567", "7"), ("+447911123456", "44"),
+                            ("+971501234567", "971"), ("deleted-4", ""), ("", "")):
+            self.assertEqual(country_code(phone), code)
 
     def test_toggle(self):
         me = self.api(self.a)

@@ -18,6 +18,8 @@ from rest_framework import generics, permissions, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from accounts.phones import possible_numbers
+
 from . import call_service as cs
 from .blocks import (
     block_user,
@@ -64,10 +66,12 @@ def _notify_conversation_changed(conversation, request, event="conversation_upda
     )
 
 
-def _find_user_by_phone(phone):
-    """Exact match on the FULL number – works whether or not it is hidden."""
-    phone = str(phone or "").strip().replace(" ", "").replace("-", "")
-    return User.objects.filter(phone=phone, is_active=True).first() if phone else None
+def _find_user_by_phone(phone, me):
+    """The whole number is needed, hidden or not. Without a country code it
+    means a number from my own country."""
+    numbers = possible_numbers(phone, me.phone)
+    found = {u.phone: u for u in User.objects.filter(phone__in=numbers, is_active=True)}
+    return next((found[n] for n in numbers if n in found), None)
 
 
 def detect_message_type(file):
@@ -138,7 +142,7 @@ class StartPrivateChatView(APIView):
     permission_classes = [permissions.IsAuthenticated]
 
     def post(self, request):
-        """{"user_id": 5} or {"phone": "+97798..."} (the full number)."""
+        """{"user_id": 5} or {"phone": "98..."} (+country code if abroad)."""
         other_user_id = request.data.get("user_id")
         phone = request.data.get("phone")
 
@@ -152,7 +156,7 @@ class StartPrivateChatView(APIView):
                 return Response({"error": "Invalid user_id"}, status=400)
             other_user = User.objects.filter(id=other_user_id, is_active=True).first()
         else:
-            other_user = _find_user_by_phone(phone)
+            other_user = _find_user_by_phone(phone, request.user)
 
         if not other_user:
             return Response({"error": "User not found"}, status=404)
@@ -891,7 +895,7 @@ class SearchUserByPhoneView(APIView):
                 status=400
             )
 
-        user = _find_user_by_phone(phone)
+        user = _find_user_by_phone(phone, request.user)
 
         # People who blocked me can't be found; people I blocked still can,
         # so I'm able to unblock them.
