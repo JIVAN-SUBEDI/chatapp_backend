@@ -445,6 +445,8 @@ def send_message_push(*, token, message_data):
                     aps=messaging.Aps(
                         alert=messaging.ApsAlert(title=title, body=body),
                         sound="default",
+                        # Lets the app's extension add sender_avatar to the banner.
+                        mutable_content=True,
                     ),
                 ),
             ),

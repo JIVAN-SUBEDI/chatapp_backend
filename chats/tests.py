@@ -272,6 +272,40 @@ class SocketTests(Base):
         await old.disconnect()
 
 
+    def test_read_message_means_read_up_to_it(self):
+        conv = self.private(self.a, self.b)
+        Message.objects.bulk_create(
+            [Message(conversation_id=conv, sender=self.a, text=str(i)) for i in range(700)])
+        ids = list(Message.objects.order_by("id").values_list("id", flat=True))
+        # Same time on every message: only the id says what came before.
+        Message.objects.update(created_at=Message.objects.get(pk=ids[0]).created_at)
+        async_to_sync(self._read)(conv, ids[650])
+        unread = Message.objects.exclude(read_by=self.b).values_list("id", flat=True)
+        self.assertEqual(list(unread), ids[651:])
+
+        old = self.private(self.a, self.c)
+        self.send(self.a, old)
+        last = self.send(self.a, old).data["id"]
+        async_to_sync(self._read_old)(old, last)
+        self.assertFalse(Message.objects.filter(conversation_id=old).exclude(read_by=self.c).exists())
+
+    async def _read(self, conv, message_id):
+        ws = await self.connect(RealtimeConsumer, self.b)
+        other = await self.connect(RealtimeConsumer, self.b)
+        await ws.send_json_to(
+            {"event": "read_message", "conversation_id": conv, "message_id": message_id})
+        got = await self.until(other, "message_read")   # my other phone clears its badge
+        self.assertEqual(got["data"]["message_id"], message_id)
+        await ws.disconnect()
+        await other.disconnect()
+
+    async def _read_old(self, conv, message_id):
+        ws = await self.connect(ChatConsumer, self.c, conversation_id=conv)
+        await ws.send_json_to({"action": "read_message", "message_id": message_id})
+        await self.until(ws, "read_message")
+        await ws.disconnect()
+
+
 class DeleteAccountTests(Base):
     def delete(self, user, phone):
         return self.api(user).delete("/api/accounts/delete/", {"phone": phone}, format="json")
@@ -781,3 +815,42 @@ class CheckDataTests(Base):
         self.assertLess(abs((message.updated_at - stamp).total_seconds()), 0.002)
         self.assertTrue(message.read_by.filter(pk=self.b.pk).exists())
         self.assertEqual(self.send(self.a, conv).status_code, 201)
+
+
+class MessagePushTests(Base):
+    def test_iphone_banner_can_show_the_photo(self):
+        self.a.profile_picture.save("me.jpg", ContentFile(b"x"))
+        conv = self.private(self.a, self.b)
+        UserFCMToken.objects.create(user=self.b, token="f1", platform="ios")
+        with patch("builtins.print"), patch("chats.firebase.init_firebase"), \
+                patch("chats.firebase.messaging.send", return_value="id") as send:
+            self.send(self.a, conv)
+        sent = json.loads(str(send.call_args.args[0]))
+        self.assertEqual(sent["apns"]["payload"]["aps"]["mutable-content"], 1)
+        self.assertNotIn("notification", sent)
+        avatar = sent["data"]["sender_avatar"]
+        self.assertTrue(avatar.startswith("https://hiddenly.org/media/profiles/"), avatar)
+        self.assertTrue(avatar.endswith(".jpg"))
+
+        # Over the socket too, where there is no request to build the address.
+        message = Message.objects.create(conversation_id=conv, sender=self.a, text="yo")
+        with patch("chats.firebase.send_message_push") as push:
+            from .realtime import push_new_message
+            push_new_message(message, self.a)
+        self.assertEqual(push.call_args.kwargs["message_data"]["sender_avatar"], avatar)
+
+        self.b.profile_picture = None
+        self.b.save()
+        with patch("chats.firebase.send_message_push") as push:
+            push_new_message(Message.objects.create(
+                conversation_id=conv, sender=self.b, text="x"), self.b)
+        self.assertEqual(push.call_args, None)       # A has no device
+        UserFCMToken.objects.create(user=self.a, token="f2", platform="ios")
+        with patch("chats.firebase.send_message_push") as push:
+            push_new_message(Message.objects.create(
+                conversation_id=conv, sender=self.b, text="x"), self.b)
+        self.assertEqual(push.call_args.kwargs["message_data"]["sender_avatar"], "")
+
+    def test_socket_buffer(self):
+        from backend import settings  # the real one: tests swap in a memory layer
+        self.assertEqual(settings.CHANNEL_LAYERS["default"]["CONFIG"]["capacity"], 1500)

@@ -225,7 +225,8 @@ class ChatConsumer(AsyncWebsocketConsumer):
                 id=message_id,
                 conversation_id=self.conversation_id
             )
-            message.read_by.add(self.user)
+            from .unread import mark_read_up_to
+            mark_read_up_to(self.user, message)
             return True
         except Message.DoesNotExist:
             return False

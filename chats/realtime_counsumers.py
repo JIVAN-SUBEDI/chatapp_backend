@@ -36,6 +36,7 @@ from django.core.cache import cache
 from django.utils import timezone
 
 from . import call_service as cs
+from .unread import mark_read_up_to
 from .blocks import blocked_ids, can_signal, send_denied_reason
 from .models import Conversation, ConversationMember, Message
 from .realtime import (
@@ -704,13 +705,7 @@ class RealtimeConsumer(AsyncWebsocketConsumer):
             message = Message.objects.get(id=message_id, conversation_id=conversation_id)
         except (Message.DoesNotExist, ValueError, TypeError):
             return False
-        # Reading the newest message means everything before it is read too.
-        older = Message.objects.filter(
-            conversation_id=conversation_id, created_at__lte=message.created_at
-        ).exclude(read_by=self.user).exclude(sender=self.user)
-        for m in older[:500]:
-            m.read_by.add(self.user)
-        message.read_by.add(self.user)
+        mark_read_up_to(self.user, message)
         return True
 
     @database_sync_to_async

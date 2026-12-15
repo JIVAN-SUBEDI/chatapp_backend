@@ -130,7 +130,10 @@ def _push_new_message(message, sender, request, media_count, detected_types):
 
     conversation = message.conversation
     sender_name = user_display_name(sender)
-    sender_avatar = user_avatar_url(sender, request)
+    # The iPhone downloads this for the banner: it must be the public https
+    # address, which a request behind the proxy may not give.
+    public = getattr(settings, "PUBLIC_BASE_URL", "")
+    sender_avatar = user_avatar_url(sender, None if public else request)
 
     if media_count > 1:
         detected_types = detected_types or []

@@ -233,6 +233,9 @@ CHANNEL_LAYERS = {
                     "redis://127.0.0.1:6379/0",
                 )
             ],
+            # Messages waiting for one socket. The default (100) overflows when
+            # people send fast, and the app silently misses messages.
+            "capacity": 1500,
         },
     },
 }
@@ -241,6 +244,8 @@ CHANNEL_LAYERS = {
 # =========================
 
 MEDIA_URL = "/media/"
+# Full links (photos in pushes, socket messages) start with this.
+PUBLIC_BASE_URL = "https://hiddenly.org"
 MEDIA_ROOT = BASE_DIR / "media"
 
 # =========================

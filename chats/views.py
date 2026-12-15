@@ -48,7 +48,7 @@ from .realtime import (
     user_display_name,
 )
 from .serializers import ConversationSerializer, MessageSerializer, UserMiniSerializer
-from .unread import with_unread_count
+from .unread import mark_read_up_to, with_unread_count
 
 User = get_user_model()
 
@@ -827,16 +827,7 @@ class MarkMessageReadView(APIView):
         if not is_member:
             return Response({"error": "You are not a member"}, status=403)
 
-        # Reading a message means everything before it is read too.
-        for older in (
-            Message.objects
-            .filter(conversation_id=message.conversation_id,
-                    created_at__lte=message.created_at)
-            .exclude(sender=request.user)
-            .exclude(read_by=request.user)[:500]
-        ):
-            older.read_by.add(request.user)
-        message.read_by.add(request.user)
+        mark_read_up_to(request.user, message)
 
         notify_conversation(message.conversation_id, "message_read", {
             "message_id": message.id,
@@ -859,19 +850,12 @@ class MarkConversationReadView(APIView):
         if not is_member:
             return Response({"error": "You are not a member"}, status=403)
 
-        unread = (
-            Message.objects
-            .filter(conversation_id=conversation_id)
-            .exclude(read_by=request.user)
-        )
-        for message in unread.iterator():
-            message.read_by.add(request.user)
-
         last = (
             Message.objects.filter(conversation_id=conversation_id)
-            .order_by("-created_at").first()
+            .order_by("-id").first()
         )
         if last:
+            mark_read_up_to(request.user, last)
             notify_conversation(conversation_id, "message_read", {
                 "message_id": last.id,
                 "user_id": request.user.id,
