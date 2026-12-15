@@ -18,6 +18,7 @@ from django.contrib import admin
 from django.urls import path,include
 from django.conf.urls.static import static
 from django.conf import settings
+from chats import links
 from chats.views import chat_test_page
 from rest_framework_simplejwt.views import TokenRefreshView
 
@@ -25,7 +26,19 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/accounts/',include('accounts.urls')),
     path("api/chat/", include("chats.urls")),
-    path("",chat_test_page),
+    path("", links.home),
     path("api/token/refresh/", TokenRefreshView.as_view(), name="token_refresh"),
+
+    # hiddenly.org invite links (pages + the files that let the app open them)
+    path("u/", links.profile_link),
+    path("invite/", links.invite_link),
+    path(".well-known/apple-app-site-association", links.apple_app_site_association),
+    path(".well-known/assetlinks.json", links.asset_links),
+    path("links/<str:name>", links.link_asset),
 ]
+
+# The old API test page, only on a development machine.
+if settings.DEBUG:
+    urlpatterns.append(path("chat-test/", chat_test_page))
+
 urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)

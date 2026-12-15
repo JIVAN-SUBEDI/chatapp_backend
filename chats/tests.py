@@ -854,3 +854,41 @@ class MessagePushTests(Base):
     def test_socket_buffer(self):
         from backend import settings  # the real one: tests swap in a memory layer
         self.assertEqual(settings.CHANNEL_LAYERS["default"]["CONFIG"]["capacity"], 1500)
+
+
+class InviteLinkTests(SimpleTestCase):
+    def test_app_ownership_files(self):
+        for url, key in (("/.well-known/apple-app-site-association", "applinks"),
+                         ("/.well-known/assetlinks.json", None)):
+            res = self.client.get(url, secure=True)
+            self.assertEqual((res.status_code, res["Content-Type"]), (200, "application/json"), url)
+            data = res.json()
+            if key:
+                self.assertEqual(data[key]["details"][0]["appID"],
+                                 "S63RJ2SBPM.com.johnworkspace.hiddenly")
+            else:
+                self.assertEqual(len(data[0]["target"]["sha256_cert_fingerprints"]), 2)
+
+    def test_pages(self):
+        res = self.client.get("/u/", {"id": "5", "n": '<b>Asha</b> "x"'}, secure=True)
+        html = res.content.decode()
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("&lt;b&gt;Asha&lt;/b&gt; &quot;x&quot; wants to chat with you", html)
+        self.assertNotIn("<b>Asha", html)
+        self.assertIn('content="https://testserver/links/share.png"', html)
+        self.assertIn("hiddenly://", html)
+        home = self.client.get("/")
+        self.assertContains(home, "keep your number to yourself")
+        self.assertNotContains(home, "Chat Backend Test")
+        res = self.client.get("/invite/")
+        self.assertContains(res, "Join me on Hiddenly")
+        self.assertContains(res, "apps.apple.com/app/id6846156646")
+
+    def test_assets(self):
+        for name, kind in (("icon.png", "image/png"), ("hero.webp", "image/webp"),
+                           ("PlusJakartaSans-ExtraBold.ttf", "font/ttf")):
+            res = self.client.get(f"/links/{name}")
+            self.assertEqual((res.status_code, res["Content-Type"]), (200, kind))
+            res.close()
+        for bad in ("..%2Fsettings.py", "nope.png", "%2E%2E%2F%2E%2E%2Fmanage.py"):
+            self.assertEqual(self.client.get(f"/links/{bad}").status_code, 404, bad)

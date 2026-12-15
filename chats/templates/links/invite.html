@@ -1,0 +1,36 @@
+{% extends "links/base.html" %}
+{% block title %}Join me on Hiddenly Chat{% endblock %}
+{% block share_title %}Join me on Hiddenly Chat 🔒{% endblock %}
+{% block twitter_title %}Join me on Hiddenly Chat 🔒{% endblock %}
+
+{% block card %}
+  <img class="logo" src="/links/icon.webp" alt="Hiddenly" width="92" height="92">
+  <div class="eyebrow">✨ You're invited</div>
+  <h1 id="title">Join me on Hiddenly</h1>
+  <p class="lead" id="lead">Private messages and voice &amp; video calls with the people who matter. Free, and your number stays yours.</p>
+{% endblock %}
+
+{% block script %}
+<script>
+  // Phones jump straight to their store; computers stay on this page.
+  (function () {
+    var ua = navigator.userAgent || '';
+    var pkg = 'com.johnworkspace.hiddenly';
+    if (/android/i.test(ua)) {
+      document.getElementById('title').textContent = 'Opening Google Play…';
+      // Prefer the Play Store app; browsers that block silent intents get
+      // the Play app's own address next, then the web page.
+      location.replace('intent://details?id=' + pkg + '#Intent;scheme=market;package=com.android.vending;end');
+      setTimeout(function () {
+        if (!document.hidden) location.replace('market://details?id=' + pkg);
+      }, 400);
+      setTimeout(function () {
+        if (!document.hidden) location.replace('{{ play_url|escapejs }}');
+      }, 1100);
+    } else if (/iPhone|iPad|iPod/i.test(ua)) {
+      document.getElementById('title').textContent = 'Opening the App Store…';
+      location.replace('{{ ios_url|escapejs }}');
+    }
+  })();
+</script>
+{% endblock %}

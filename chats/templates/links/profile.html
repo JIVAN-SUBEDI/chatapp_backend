@@ -1,0 +1,87 @@
+{% extends "links/base.html" %}
+{% block title %}{% if name %}Message {{ name }} on Hiddenly{% else %}Message me on Hiddenly{% endif %}{% endblock %}
+{% block share_title %}{% if name %}Message {{ name }} on Hiddenly 🔒{% else %}Message me on Hiddenly 🔒{% endif %}{% endblock %}
+{% block twitter_title %}{% if name %}Message {{ name }} on Hiddenly 🔒{% else %}Message me on Hiddenly 🔒{% endif %}{% endblock %}
+{% block share_text %}Tap to chat{% if name %} with {{ name }}{% endif %} on Hiddenly. Free on iPhone and Android.{% endblock %}
+{% block bubble %}{% if name %}Hi, it's {{ name }} 👋{% else %}Hey! Chat with me here 👋{% endif %}{% endblock %}
+
+{% block card %}
+  {% if name %}
+    <div class="avatar" aria-hidden="true">{{ name|slice:":1"|upper }}<img src="/links/icon.webp" alt=""></div>
+  {% else %}
+    <img class="logo" src="/links/icon.webp" alt="Hiddenly" width="92" height="92">
+  {% endif %}
+  <div class="eyebrow">💬 Chat invite</div>
+  <h1 id="title">{% if name %}{{ name }} wants to chat with you{% else %}Message me on Hiddenly{% endif %}</h1>
+  <p class="lead" id="lead">Already have Hiddenly? It opens straight into the chat. New here? Get the free app, it takes a minute.</p>
+
+  <a class="btn btn-primary" id="open" href="#">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.6 8.6 0 0 1-3.8-.9L3 20l1.1-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg>
+    Open chat in Hiddenly
+  </a>
+  <div class="divider">Don't have the app yet?</div>
+{% endblock %}
+
+{% block script %}
+<script>
+  (function () {
+    var q = new URLSearchParams(location.search);
+    var phone = (q.get('p') || '').trim();
+    var uid   = (q.get('id') || '').trim();
+    var name  = (q.get('n') || '').trim();
+    var ua = navigator.userAgent || '';
+    var isAndroid = /android/i.test(ua);
+    var isiOS = /iPhone|iPad|iPod/i.test(ua);
+    var pkg = 'com.johnworkspace.hiddenly';
+
+    // The referrer rides through the Play install, so the app can open the
+    // inviter's chat on first launch (deferred deep link).
+    var refQ = uid ? 'id=' + encodeURIComponent(uid)
+             : phone ? 'p=' + encodeURIComponent(phone) : '';
+    if (refQ && name) refQ += '&n=' + encodeURIComponent(name);
+    var playWeb = 'https://play.google.com/store/apps/details?id=' + pkg
+      + (refQ ? '&referrer=' + encodeURIComponent(refQ) : '');
+    var store = isAndroid ? playWeb : '{{ ios_url|escapejs }}';
+
+    if (!name && phone) document.getElementById('title').textContent = 'Message ' + phone + ' on Hiddenly';
+
+    // An id link keeps the number private; a p link carries it openly.
+    var path = uid ? 'u/?id=' + encodeURIComponent(uid) : 'u/' + encodeURIComponent(phone);
+    var app = 'hiddenly://' + path;
+    // Android's one-link answer: open the app, or its Play Store page.
+    var appIntent = 'intent://' + path + '#Intent;scheme=hiddenly;package=' + pkg +
+      ';S.browser_fallback_url=' + encodeURIComponent(playWeb) + ';end';
+
+    var openBtn = document.getElementById('open');
+    if (isAndroid) document.getElementById('android').href = playWeb;
+    if (!phone && !uid) { openBtn.style.display = 'none'; document.querySelector('.divider').style.display = 'none'; }
+    else { openBtn.href = isAndroid ? appIntent : app; }
+
+    if (isAndroid && (phone || uid)) {
+      // A split-second splash, then go at once.
+      document.getElementById('title').textContent = 'Opening Hiddenly…';
+      document.getElementById('lead').textContent = 'Taking you to the chat, or to Google Play.';
+      // Three tries, fastest first; each is skipped once one lands (page hidden).
+      location.replace(appIntent);
+      setTimeout(function () {
+        if (!document.hidden) location.replace('market://details?id=' + pkg
+          + (refQ ? '&referrer=' + encodeURIComponent(refQ) : ''));
+      }, 400);
+      setTimeout(function () {
+        if (!document.hidden) location.replace(store);
+      }, 1100);
+    } else if (isiOS && (phone || uid)) {
+      // Tap only. With the app installed Apple opens it before this page
+      // shows, and poking a missing app makes Safari show an error.
+      openBtn.addEventListener('click', function (e) {
+        e.preventDefault();
+        var t = Date.now();
+        setTimeout(function () {
+          if (Date.now() - t < 1600 && !document.hidden) location.href = store;
+        }, 1200);
+        location.href = app;
+      });
+    }
+  })();
+</script>
+{% endblock %}
