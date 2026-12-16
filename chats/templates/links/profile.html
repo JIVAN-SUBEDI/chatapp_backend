@@ -71,8 +71,12 @@
         if (!document.hidden) location.replace(store);
       }, 1100);
     } else if (isiOS && (phone || uid)) {
-      // Tap only. With the app installed Apple opens it before this page
-      // shows, and poking a missing app makes Safari show an error.
+      // With the app installed Apple opens it before this page shows, so
+      // reaching here means it's missing: go straight to the App Store.
+      // (Never try hiddenly:// on its own, Safari shows an error for a missing app.)
+      document.getElementById('title').textContent = 'Opening the App Store…';
+      document.getElementById('lead').textContent = 'Get Hiddenly, then tap the link again to open the chat.';
+      location.replace(store);
       openBtn.addEventListener('click', function (e) {
         e.preventDefault();
         var t = Date.now();
