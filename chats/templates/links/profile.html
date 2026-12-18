@@ -17,7 +17,7 @@
 
   <a class="btn btn-primary" id="open" href="#">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 8.6 8.6 0 0 1-3.8-.9L3 20l1.1-4.6A8.4 8.4 0 0 1 12 3a8.4 8.4 0 0 1 9 8.5z"/></svg>
-    Open chat in Hiddenly
+    <span id="open-label">Open chat in Hiddenly</span>
   </a>
   <div class="divider">Don't have the app yet?</div>
 {% endblock %}
@@ -71,20 +71,35 @@
         if (!document.hidden) location.replace(store);
       }, 1100);
     } else if (isiOS && (phone || uid)) {
-      // With the app installed Apple opens it before this page shows, so
-      // reaching here means it's missing: go straight to the App Store.
-      // (Never try hiddenly:// on its own, Safari shows an error for a missing app.)
-      document.getElementById('title').textContent = 'Opening the App Store…';
-      document.getElementById('lead').textContent = 'Get Hiddenly, then tap the link again to open the chat.';
-      location.replace(store);
-      openBtn.addEventListener('click', function (e) {
-        e.preventDefault();
+      // With the app installed and current, Apple opens it before this page
+      // ever shows, so the page showing means no app (or an old one).
+      // The App Store drops everything on the way through, so the invite
+      // rides the clipboard: a tap copies this link, and the app reads it
+      // once after sign-up and opens this chat. Copying needs a real tap,
+      // which is why iPhones get no auto-redirect.
+      document.getElementById('lead').textContent =
+        'Get Hiddenly below. After you sign up, this chat opens by itself.';
+      document.getElementById('open-label').textContent = 'Get Hiddenly';
+      document.querySelector('.divider').style.display = 'none';
+      var copyThen = function (go) {
+        return function (e) {
+          e.preventDefault();
+          try { navigator.clipboard.writeText(location.href).then(go, go); }
+          catch (_) { go(); }
+        };
+      };
+      openBtn.addEventListener('click', copyThen(function () {
+        // Already installed? The app link wins; the store catches the rest.
         var t = Date.now();
         setTimeout(function () {
           if (Date.now() - t < 1600 && !document.hidden) location.href = store;
         }, 1200);
         location.href = app;
-      });
+      }));
+      // The App Store button below must not lose the invite either.
+      document.getElementById('ios').addEventListener('click', copyThen(function () {
+        location.href = store;
+      }));
     }
   })();
 </script>
